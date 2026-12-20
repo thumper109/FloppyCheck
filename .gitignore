@@ -1,0 +1,13 @@
+# Build outputs
+FloppyCheck
+*.o
+
+# Local emulator config & temp files
+dev.fs-uae
+*.tmp
+*.adf
+*.uaem
+
+# OS / Editor clutter
+.DS_Store
+.vscode/
