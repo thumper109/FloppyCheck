@@ -13,3 +13,8 @@ dev.fs-uae
 # OS / Editor clutter
 .DS_Store
 .vscode/
+
+# include a bunch of things.
+!Disk.info
+!FloppyCheck.info
+
