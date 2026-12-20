@@ -45,7 +45,9 @@ struct IntuitionBase *IntuitionBase = NULL;
 struct GfxBase       *GfxBase       = NULL;
 struct Library       *GadToolsBase  = NULL;
 
-static STRPTR         drive_labels[] = { "DF0:", "DF1:", "DF2:", "DF3:", NULL };
+static STRPTR         drive_labels[] = {
+    (STRPTR)"DF0:", (STRPTR)"DF1:", (STRPTR)"DF2:", (STRPTR)"DF3:", NULL
+};
 static struct Window *win        = NULL;
 static struct Gadget *glist      = NULL;
 static struct Gadget *gad_counts = NULL;
@@ -63,7 +65,7 @@ static struct Gadget *create_slot_gadgets(struct Gadget *gad, struct NewGadget *
     ng->ng_TopEdge    = top_edge;
     ng->ng_Width      = 84;
     ng->ng_Height     = 16;
-    ng->ng_GadgetText = "Drive:";
+    ng->ng_GadgetText = (CONST_STRPTR)"Drive:";
     ng->ng_GadgetID   = id_drive;
     ng->ng_Flags      = PLACETEXT_LEFT;
     gad = slots[slot].gad_drive = CreateGadget(CYCLE_KIND, gad, ng,
@@ -75,7 +77,7 @@ static struct Gadget *create_slot_gadgets(struct Gadget *gad, struct NewGadget *
     ng->ng_TopEdge    = top_edge;
     ng->ng_Width      = 80;
     ng->ng_Height     = 16;
-    ng->ng_GadgetText = "Test/Stop";
+    ng->ng_GadgetText = (CONST_STRPTR)"Test/Stop";
     ng->ng_GadgetID   = id_start;
     ng->ng_Flags      = PLACETEXT_IN;
     gad = slots[slot].gad_btn = CreateGadget(BUTTON_KIND, gad, ng, TAG_DONE);
@@ -84,7 +86,7 @@ static struct Gadget *create_slot_gadgets(struct Gadget *gad, struct NewGadget *
     ng->ng_TopEdge    = top_edge;
     ng->ng_Width      = 178;
     ng->ng_Height     = 16;
-    ng->ng_GadgetText = "";
+    ng->ng_GadgetText = (CONST_STRPTR)"";
     ng->ng_GadgetID   = id_status;
     ng->ng_Flags      = PLACETEXT_LEFT;
     gad = slots[slot].gad_status = CreateGadget(TEXT_KIND, gad, ng,
@@ -132,7 +134,7 @@ BOOL gui_init(void)
     ng.ng_TopEdge    = 68;
     ng.ng_Width      = 310;
     ng.ng_Height     = 16;
-    ng.ng_GadgetText = "";
+    ng.ng_GadgetText = (CONST_STRPTR)"";
     ng.ng_GadgetID   = GID_COUNTS;
     ng.ng_Flags      = PLACETEXT_LEFT;
     gad = gad_counts = CreateGadget(TEXT_KIND, gad, &ng,
@@ -144,7 +146,7 @@ BOOL gui_init(void)
     ng.ng_TopEdge    = 68;
     ng.ng_Width      = 82;
     ng.ng_Height     = 16;
-    ng.ng_GadgetText = "Quit";
+    ng.ng_GadgetText = (CONST_STRPTR)"Quit";
     ng.ng_GadgetID   = GID_QUIT;
     ng.ng_Flags      = PLACETEXT_IN;
     gad = CreateGadget(BUTTON_KIND, gad, &ng, TAG_DONE);
@@ -154,7 +156,7 @@ BOOL gui_init(void)
     ng.ng_TopEdge    = 92;
     ng.ng_Width      = 400;
     ng.ng_Height     = 84;
-    ng.ng_GadgetText = "";
+    ng.ng_GadgetText = (CONST_STRPTR)"";
     ng.ng_GadgetID   = GID_LOG;
     ng.ng_Flags      = PLACETEXT_LEFT;
     gad = gad_log = CreateGadget(LISTVIEW_KIND, gad, &ng,
