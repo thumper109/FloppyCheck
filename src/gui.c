@@ -1,5 +1,10 @@
 /*
- * FloppyCheck - GadTools GUI window, gadgets, and event handling.
+ * FloppyCheck - GadTools GUI window, gadgets, menus, and event handling.
+ *
+ * Targets AmigaOS 2.04 (v37) through 3.2 using gadtools.library, intuition,
+ * graphics, and asl.library. Features requiring v39+ (AmigaOS 3.0+), such as
+ * ObtainBestPen() for the coloured status indicators and NewLook menus, are
+ * guarded by runtime version checks or ignored safely by older OS releases.
  *
  * Authored By: Google Gemini
  * High Level Design By: Randall Crook
@@ -30,44 +35,49 @@
 #include "gui.h"
 #include "log.h"
 
-/* Gadget IDs */
-#define GID_DRIVE_A  1
-#define GID_START_A  2
-#define GID_STATUS_A 3
-#define GID_DRIVE_B  4
-#define GID_START_B  5
-#define GID_STATUS_B 6
+/* Gadget IDs referenced during IDCMP_GADGETUP dispatch. */
+#define GID_DRIVE_A     1
+#define GID_START_A     2
+#define GID_STATUS_A    3
+#define GID_DRIVE_B     4
+#define GID_START_B     5
+#define GID_STATUS_B    6
 #define GID_COUNTS      7
 #define GID_SKIP_FORMAT 8
 #define GID_SAVE_LOG    9
 #define GID_QUIT        10
 #define GID_LOG         11
 
-/* Menu IDs */
+/* UserData values attached to GadTools NewMenu items for IDCMP_MENUPICK. */
 #define MID_ABOUT       1
 #define MID_QUIT        2
 
+/* Shared geometry for the recessed status LED drawn next to each drive picker. */
 #define LED_LEFT   146
 #define LED_WIDTH  16
 #define LED_HEIGHT 16
 
+/* Per-slot UI widgets and cached display state (decoupled from disk.c DriveJob). */
 typedef struct {
     struct Gadget *gad_drive;
     struct Gadget *gad_btn;
     struct Gadget *gad_status;
     WORD           led_top;
     LedState       led_state;
-    char           status_buf[80];
+    char           status_buf[80]; /* Persistent backing buffer for GTTX_Text. */
 } GuiSlot;
 
+/* Shared library bases opened by gui_init() and used by AmigaOS proto/ headers. */
 struct IntuitionBase *IntuitionBase = NULL;
 struct GfxBase       *GfxBase       = NULL;
 struct Library       *GadToolsBase  = NULL;
 struct Library       *AslBase       = NULL;
 
+/* Cycle gadget labels; NULL-terminated as required by GTCY_Labels. */
 static STRPTR         drive_labels[] = {
     (STRPTR)"DF0:", (STRPTR)"DF1:", (STRPTR)"DF2:", (STRPTR)"DF3:", NULL
 };
+/* GadTools menu specification for the Project menu strip. */
 static struct NewMenu app_menus[] = {
     { NM_TITLE, (STRPTR)"Project",  NULL,        0, 0, NULL },
     { NM_ITEM,  (STRPTR)"About...", (STRPTR)"?", 0, 0, (APTR)MID_ABOUT },
@@ -84,9 +94,18 @@ static APTR           vi         = NULL;
 static GuiSlot        slots[NUM_SLOTS];
 static LONG           led_pens[3] = { -1, -1, -1 };
 static BOOL           led_pens_owned[3] = { FALSE, FALSE, FALSE };
-static char           counts_buf[64];
-static char           last_drawer[256] = "RAM:";
+static char           counts_buf[64];          /* Persistent backing buffer for counts. */
+static char           last_drawer[256] = "RAM:"; /* Remembered ASL drawer between saves. */
 
+/*
+ * Allocate display pens for the three LED indicator states.
+ *
+ * On AmigaOS 3.0+ (graphics.library v39+), ObtainBestPen() matches the target
+ * 32-bit left-justified RGB triples against the public screen palette (and
+ * allocates free pens if available). On 4-color screens, Workbench will map
+ * to the closest existing palette entries. On AmigaOS 2.04/2.1 (< v39), we
+ * fall back to standard DrawInfo pens because ObtainBestPen() does not exist.
+ */
 static void obtain_led_pens(void)
 {
     struct ColorMap *cm;
@@ -129,6 +148,11 @@ static void obtain_led_pens(void)
     }
 }
 
+/*
+ * Release pens previously acquired with ObtainBestPen().
+ * Must be called before CloseWindow(win) so win->WScreen->ViewPort.ColorMap
+ * is guaranteed to still be valid.
+ */
 static void release_led_pens(void)
 {
     struct ColorMap *cm;
@@ -148,6 +172,7 @@ static void release_led_pens(void)
     }
 }
 
+/* Draw one slot's recessed bevel box and fill its interior with the active pen. */
 static void draw_slot_led(LONG slot)
 {
     LONG pen;
@@ -169,10 +194,12 @@ static void draw_slot_led(LONG slot)
                  GT_VisualInfo, (ULONG)vi,
                  GTBB_Recessed, TRUE,
                  TAG_DONE);
+    /* GadTools bevel borders are 2 px wide left/right and 1 px tall top/bottom. */
     SetAPen(win->RPort, (ULONG)pen);
     RectFill(win->RPort, x + 2, y + 1, x + LED_WIDTH - 3, y + LED_HEIGHT - 2);
 }
 
+/* Display program metadata and build date via a standard Intuition requester. */
 static void show_about_dialog(void)
 {
     struct EasyStruct es;
@@ -191,6 +218,13 @@ static void show_about_dialog(void)
     EasyRequestArgs(win, &es, NULL, NULL);
 }
 
+/*
+ * Build a timestamped default filename ("YYMMDD_HHMMSS_floppycheck.log").
+ *
+ * Uses dos.library DateStamp() and DateToStr() (FORMAT_CDN = dd-mm-yy) so no
+ * C-library timezone quirks or forbidden AmigaDOS characters (':' / '/') appear.
+ * Kept to 29 characters to fit within the classic 30-char OFS/FFS limit.
+ */
 static void build_default_log_name(char *buf, ULONG buf_size)
 {
     struct DateTime dt;
@@ -223,6 +257,11 @@ static void build_default_log_name(char *buf, ULONG buf_size)
     }
 }
 
+/*
+ * Open an ASL save-file requester and persist the current log contents.
+ * Path and message buffers are static to keep stack usage minimal under the
+ * default 4 KB AmigaOS process stack.
+ */
 static void save_log_dialog(void)
 {
     struct FileRequester *fr;
@@ -275,6 +314,10 @@ static void save_log_dialog(void)
     FreeAslRequest(fr);
 }
 
+/*
+ * Build the Drive cycle gadget, Test/Stop button, and status text box for one
+ * slot row (leaving a 16x16 gap at LED_LEFT for draw_slot_led()).
+ */
 static struct Gadget *create_slot_gadgets(struct Gadget *gad, struct NewGadget *ng,
                                           LONG slot, WORD top_edge,
                                           UWORD id_drive, UWORD id_start, UWORD id_status,
@@ -328,6 +371,7 @@ BOOL gui_init(void)
     memset(slots, 0, sizeof(slots));
     memset(&ng, 0, sizeof(ng));
 
+    /* Open core OS 2.04+ libraries; asl.library is optional (Save Log only). */
     IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 37);
     GfxBase       = (struct GfxBase *)OpenLibrary("graphics.library", 37);
     GadToolsBase  = OpenLibrary("gadtools.library", 37);
@@ -427,6 +471,7 @@ BOOL gui_init(void)
         return FALSE;
     }
 
+    /* Build and attach the Project menu strip; ClearMenuStrip() runs on cleanup. */
     menu_strip = CreateMenus(app_menus, GTMN_FrontPen, 0, TAG_DONE);
     if (menu_strip) {
         if (LayoutMenus(menu_strip, vi,
@@ -451,6 +496,7 @@ BOOL gui_init(void)
 
 void gui_cleanup(void)
 {
+    /* Detach log gadget, release screen pens, and remove menus before CloseWindow(). */
     log_bind_gadget(NULL, NULL);
     release_led_pens();
     if (win && menu_strip) {
@@ -518,12 +564,14 @@ BOOL gui_handle_events(void)
                 keep_running = FALSE;
                 break;
             case IDCMP_REFRESHWINDOW:
+                /* Redraw custom bevel/fill LEDs alongside GadTools gadget refresh. */
                 GT_BeginRefresh(win);
                 draw_slot_led(0);
                 draw_slot_led(1);
                 GT_EndRefresh(win, TRUE);
                 break;
             case IDCMP_MENUPICK:
+                /* Follow NextSelect chain to handle drag-selected multiple items. */
                 if (menu_strip) {
                     while (code != MENUNULL) {
                         struct MenuItem *item = ItemAddress(menu_strip, code);
@@ -554,6 +602,7 @@ BOOL gui_handle_events(void)
                 } else if (g->GadgetID == GID_START_B) {
                     disk_toggle_job(1);
                 } else if (g->GadgetID == GID_SKIP_FORMAT) {
+                    /* On AmigaOS v37+, imsg->Code gives the checkbox's new 0/1 state. */
                     disk_set_skip_format((BOOL)(code != 0));
                 } else if (g->GadgetID == GID_SAVE_LOG) {
                     save_log_dialog();
@@ -615,6 +664,31 @@ void gui_update_counts(LONG pass_count, LONG fail_count)
                           GTTX_Text, (ULONG)counts_buf,
                           TAG_DONE);
     }
+}
+
+/*
+ * Prompt before starting a destructive surface check.
+ * EasyRequestArgs() returns 1 for the leftmost button ("Start") and 0 for the
+ * rightmost button ("Cancel"). Uses a static buffer to save stack space.
+ */
+BOOL gui_confirm_start(LONG unit)
+{
+    struct EasyStruct es;
+    static char       text[128];
+
+    sprintf(text,
+            "All data on the disk in DF%ld: will be\n"
+            "overwritten.\n\n"
+            "Are you sure?",
+            unit);
+
+    es.es_StructSize   = sizeof(struct EasyStruct);
+    es.es_Flags        = 0;
+    es.es_Title        = (STRPTR)"Confirm Test";
+    es.es_TextFormat   = (STRPTR)text;
+    es.es_GadgetFormat = (STRPTR)"Start|Cancel";
+
+    return (EasyRequestArgs(win, &es, NULL, NULL) == 1);
 }
 
 void gui_beep(void)

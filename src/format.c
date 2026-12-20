@@ -1,6 +1,11 @@
 /*
  * FloppyCheck - AmigaDOS quick format helper with stdout capture.
  *
+ * Invokes the system Format command synchronously via dos.library SystemTags()
+ * with stdin redirected from NIL: and stdout captured into a temp file in T:.
+ * Each line of output is then copied into the internal log pane so no popup
+ * console window is opened on Workbench.
+ *
  * Authored By: Google Gemini
  * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
@@ -18,8 +23,17 @@
 #include "format.h"
 #include "log.h"
 
+/* Temporary file in RAM-backed T: assign used to capture Format stdout. */
 #define FMT_TMP_FILE "T:floppycheck_fmt.tmp"
 
+/*
+ * Locate the AmigaDOS Format executable explicitly.
+ *
+ * On AmigaOS 2.04-3.2, Format resides in SYS:System/Format rather than C:.
+ * Processes launched from Workbench may not have SYS:System in their command
+ * search path, causing bare "Format" calls via SystemTags() to fail with RC 10
+ * ("Unknown command"). Check known paths first, then fall back to PATH lookup.
+ */
 static const char *resolve_format_cmd(void)
 {
     static const char *candidates[] = {
@@ -55,6 +69,7 @@ BOOL format_disk_amigados(LONG unit)
     format_bin = resolve_format_cmd();
     sprintf(fmt_cmd, "%s DRIVE DF%ld: NAME Empty NOICONS QUICK", format_bin, unit);
 
+    /* Redirect input from NIL: so Format cannot block waiting for a prompt. */
     in_fh  = Open((STRPTR)"NIL:", MODE_OLDFILE);
     out_fh = Open((STRPTR)FMT_TMP_FILE, MODE_NEWFILE);
     if (!in_fh || !out_fh) {
@@ -68,6 +83,7 @@ BOOL format_disk_amigados(LONG unit)
     sprintf(log_line, "[DF%ld:] %s", unit, fmt_cmd);
     log_append(log_line);
 
+    /* Synchronous execution (SYS_Asynch defaults to FALSE); caller owns FHs. */
     rc = SystemTags((STRPTR)fmt_cmd,
                     SYS_Input,  (ULONG)in_fh,
                     SYS_Output, (ULONG)out_fh,
@@ -76,11 +92,13 @@ BOOL format_disk_amigados(LONG unit)
     Close(out_fh);
     Close(in_fh);
 
+    /* SystemTags() returns -1 if the shell/command could not be started at all. */
     if (rc < 0) {
         sprintf(log_line, "[DF%ld:] ERROR: Failed to launch %s (rc=%ld).", unit, format_bin, rc);
         log_append(log_line);
     }
 
+    /* Replay captured command output line-by-line into the GUI log pane. */
     fp = fopen(FMT_TMP_FILE, "r");
     if (fp) {
         while (fgets(line, sizeof(line), fp)) {

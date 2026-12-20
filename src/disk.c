@@ -1,6 +1,12 @@
 /*
  * FloppyCheck - Asynchronous trackdisk.device dual-drive test engine.
  *
+ * Each UI slot owns an independent state machine with its own MsgPort,
+ * IOExtTD request, and Chip RAM track buffers (write + read). Because all
+ * track formatting and reading uses SendIO() instead of DoIO(), two drives
+ * can run concurrently while the GUI remains responsive in a single Wait()
+ * loop.
+ *
  * Authored By: Google Gemini
  * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
@@ -22,25 +28,32 @@
 #include "gui.h"
 #include "log.h"
 
+/* Per-slot state machine stages for asynchronous surface verification. */
 typedef enum {
     STATE_IDLE = 0,
     STATE_FORMAT_TRACK,
     STATE_READ_TRACK
 } JobState;
 
+/*
+ * Runtime state and Exec resources for one drive slot.
+ * Kept strictly free of Intuition/GadTools pointers; all UI updates go
+ * through the gui_* and log_* helper functions.
+ */
 typedef struct {
-    LONG            slot;
-    LONG            unit;
-    JobState        state;
-    LONG            track;
-    LONG            pat;
-    BOOL            io_pending;
-    struct MsgPort *port;
-    struct IOExtTD *io;
-    UBYTE          *write_buf;
-    UBYTE          *read_buf;
+    LONG            slot;       /* Slot index in jobs[] (0..NUM_SLOTS-1). */
+    LONG            unit;       /* Selected trackdisk unit (0=DF0:..3=DF3:). */
+    JobState        state;      /* Current state-machine step. */
+    LONG            track;      /* Current logical track (0..TOTAL_TRACKS-1). */
+    LONG            pat;        /* Index into patterns[] (0 or 1). */
+    BOOL            io_pending; /* TRUE between SendIO() and reply/WaitIO(). */
+    struct MsgPort *port;       /* Reply port waited on by main event loop. */
+    struct IOExtTD *io;         /* trackdisk.device extended I/O request. */
+    UBYTE          *write_buf;  /* Chip RAM buffer filled with test pattern. */
+    UBYTE          *read_buf;   /* Chip RAM buffer receiving read-back track. */
 } DriveJob;
 
+/* Alternating bit patterns (10101010 and 01010101) to catch stuck/weak bits. */
 static const UBYTE patterns[2] = { 0xAA, 0x55 };
 
 static DriveJob jobs[NUM_SLOTS];
@@ -48,6 +61,7 @@ static LONG     pass_count  = 0;
 static LONG     fail_count  = 0;
 static BOOL     skip_format = FALSE;
 
+/* Synchronously spin down the drive motor (TD_MOTOR length 0 = off). */
 static void motor_off(struct IOExtTD *io)
 {
     io->iotd_Req.io_Command = TD_MOTOR;
@@ -55,9 +69,16 @@ static void motor_off(struct IOExtTD *io)
     DoIO((struct IORequest *)io);
 }
 
+/*
+ * Release all resources owned by a drive job and return the slot to STATE_IDLE.
+ * Safe to call after partial allocation failures or when already idle.
+ * Note: callers must NOT leave j->io non-NULL if OpenDevice() failed, because
+ * CloseDevice()/motor_off() must only run on a successfully opened unit.
+ */
 static void close_job_resources(DriveJob *j)
 {
     if (j->io) {
+        /* Always drain an outstanding SendIO() before closing the device. */
         if (j->io_pending) {
             AbortIO((struct IORequest *)j->io);
             WaitIO((struct IORequest *)j->io);
@@ -84,6 +105,7 @@ static void close_job_resources(DriveJob *j)
     gui_set_slot_busy(j->slot, FALSE);
 }
 
+/* Queue an asynchronous TD_FORMAT for the job's current track and pattern. */
 static void send_format_track(DriveJob *j)
 {
     char msg[80];
@@ -101,6 +123,7 @@ static void send_format_track(DriveJob *j)
     SendIO((struct IORequest *)j->io);
 }
 
+/* Queue an asynchronous CMD_READ to verify the track just written by TD_FORMAT. */
 static void send_read_track(DriveJob *j)
 {
     memset(j->read_buf, 0, TRACK_SIZE);
@@ -113,6 +136,15 @@ static void send_read_track(DriveJob *j)
     SendIO((struct IORequest *)j->io);
 }
 
+/*
+ * Drain completed replies from a job's MsgPort and advance its state machine:
+ *   TD_FORMAT reply -> send CMD_READ for the same track
+ *   CMD_READ  reply -> compare byte-for-byte against write_buf, then advance
+ *                      to next pattern/track (or finish and optionally format).
+ *
+ * Returns immediately whenever close_job_resources() is called, because doing
+ * so deletes j->port.
+ */
 static void handle_job_reply(DriveJob *j)
 {
     struct Message *m;
@@ -138,6 +170,7 @@ static void handle_job_reply(DriveJob *j)
         if (j->state == STATE_FORMAT_TRACK) {
             send_read_track(j);
         } else if (j->state == STATE_READ_TRACK) {
+            /* Byte-for-byte compare of the track read back from the disk surface. */
             for (i = 0; i < TRACK_SIZE; i++) {
                 if (j->read_buf[i] != j->write_buf[i]) {
                     sprintf(msg, "FAIL: DF%ld: mismatch track %ld", j->unit, j->track);
@@ -153,7 +186,7 @@ static void handle_job_reply(DriveJob *j)
                 }
             }
 
-            /* Advance pattern / track */
+            /* Run both patterns on each track before moving to the next track. */
             j->pat++;
             if (j->pat >= 2) {
                 j->pat = 0;
@@ -163,6 +196,10 @@ static void handle_job_reply(DriveJob *j)
             if (j->track >= TOTAL_TRACKS) {
                 LONG done_unit = j->unit;
 
+                /*
+                 * Close trackdisk.device and spin down before calling AmigaDOS
+                 * Format, which needs exclusive access to the drive.
+                 */
                 close_job_resources(j);
 
                 if (skip_format) {
@@ -264,6 +301,15 @@ void disk_toggle_job(LONG slot)
         return;
     }
 
+    /* Confirm destructive overwrite only when starting, never when aborting. */
+    if (!gui_confirm_start(j->unit)) {
+        return;
+    }
+
+    /*
+     * trackdisk.device DMA requires buffers located in Chip RAM (MEMF_CHIP).
+     * Each active slot uses 2 * TRACK_SIZE (~11 KB), or ~22 KB for both drives.
+     */
     j->write_buf = (UBYTE *)AllocMem(TRACK_SIZE, MEMF_CHIP | MEMF_CLEAR);
     j->read_buf  = (UBYTE *)AllocMem(TRACK_SIZE, MEMF_CHIP | MEMF_CLEAR);
     if (!j->write_buf || !j->read_buf) {
@@ -290,13 +336,14 @@ void disk_toggle_job(LONG slot)
         sprintf(msg, "ERROR: DF%ld: not available", j->unit);
         gui_set_slot_status(slot, msg);
         log_append(msg);
+        /* Free IORequest directly so close_job_resources() skips CloseDevice(). */
         DeleteIORequest((struct IORequest *)j->io);
         j->io = NULL;
         close_job_resources(j);
         return;
     }
 
-    /* Check disk presence */
+    /* TD_CHANGESTATE returns io_Actual == 0 when a disk is inserted. */
     j->io->iotd_Req.io_Command = TD_CHANGESTATE;
     DoIO((struct IORequest *)j->io);
     if (j->io->iotd_Req.io_Actual != 0) {
@@ -306,7 +353,7 @@ void disk_toggle_job(LONG slot)
         return;
     }
 
-    /* Check write-protect tab */
+    /* TD_PROTSTATUS returns io_Actual == 0 when the disk is writable. */
     j->io->iotd_Req.io_Command = TD_PROTSTATUS;
     DoIO((struct IORequest *)j->io);
     if (j->io->iotd_Req.io_Actual != 0) {
