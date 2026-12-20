@@ -5,7 +5,9 @@ FloppyCheck
 # Local emulator config & temp files
 dev.fs-uae
 *.tmp
+*.log
 *.adf
+*.info
 *.uaem
 
 # OS / Editor clutter

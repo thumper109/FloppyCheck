@@ -1,6 +1,8 @@
 /*
  * FloppyCheck - AmigaDOS quick format helper.
  *
+ * Authored By: Google Gemini
+ * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
  */
 

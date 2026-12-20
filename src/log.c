@@ -1,6 +1,8 @@
 /*
  * FloppyCheck - Scrollable log list management.
  *
+ * Authored By: Google Gemini
+ * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
  */
 
@@ -12,6 +14,7 @@
 #include <proto/exec.h>
 #include <proto/gadtools.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #include "log.h"
@@ -87,4 +90,38 @@ void log_append(const char *line)
     if (log_gad && log_win) {
         GT_SetGadgetAttrs(log_gad, log_win, NULL, GTLV_Labels, (ULONG)&log_list, TAG_DONE);
     }
+}
+
+BOOL log_save(const char *path)
+{
+    FILE        *fp;
+    struct Node *node;
+    BOOL         ok = TRUE;
+
+    if (!path || path[0] == '\0') {
+        return FALSE;
+    }
+
+    fp = fopen(path, "w");
+    if (!fp) {
+        return FALSE;
+    }
+
+    for (node = log_list.lh_Head; node->ln_Succ != NULL; node = node->ln_Succ) {
+        if (node->ln_Name) {
+            if (fprintf(fp, "%s\n", node->ln_Name) < 0) {
+                ok = FALSE;
+                break;
+            }
+        }
+    }
+
+    if (ferror(fp)) {
+        ok = FALSE;
+    }
+    if (fclose(fp) != 0) {
+        ok = FALSE;
+    }
+
+    return ok;
 }

@@ -1,5 +1,7 @@
 /*
  * FloppyCheck - Dual-Drive Concurrent 880K DD Floppy Formatter & Verifier
+ * Authored By: Google Gemini
+ * High Level Design By: Randall Crook
  * Intended for release under GNU GPLv3.
  *
  * Build with m68k-amigaos-gcc via Makefile:

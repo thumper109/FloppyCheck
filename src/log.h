@@ -1,6 +1,8 @@
 /*
  * FloppyCheck - Scrollable log list management.
  *
+ * Authored By: Google Gemini
+ * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
  */
 
@@ -15,5 +17,6 @@ void         log_bind_gadget(struct Window *win, struct Gadget *gad);
 struct List *log_get_list(void);
 void         log_clear(void);
 void         log_append(const char *line);
+BOOL         log_save(const char *path);
 
 #endif /* FLOPPYCHECK_LOG_H */

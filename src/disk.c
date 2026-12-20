@@ -1,6 +1,8 @@
 /*
  * FloppyCheck - Asynchronous trackdisk.device dual-drive test engine.
  *
+ * Authored By: Google Gemini
+ * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
  */
 
@@ -42,8 +44,9 @@ typedef struct {
 static const UBYTE patterns[2] = { 0xAA, 0x55 };
 
 static DriveJob jobs[NUM_SLOTS];
-static LONG     pass_count = 0;
-static LONG     fail_count = 0;
+static LONG     pass_count  = 0;
+static LONG     fail_count  = 0;
+static BOOL     skip_format = FALSE;
 
 static void motor_off(struct IOExtTD *io)
 {
@@ -125,6 +128,7 @@ static void handle_job_reply(DriveJob *j)
             sprintf(msg, "[DF%ld:] I/O error on track %ld", j->unit, j->track);
             log_append(msg);
             fail_count++;
+            gui_set_slot_led(j->slot, LED_FAIL);
             gui_update_counts(pass_count, fail_count);
             close_job_resources(j);
             gui_beep();
@@ -141,6 +145,7 @@ static void handle_job_reply(DriveJob *j)
                     sprintf(msg, "[DF%ld:] Verify mismatch on track %ld", j->unit, j->track);
                     log_append(msg);
                     fail_count++;
+                    gui_set_slot_led(j->slot, LED_FAIL);
                     gui_update_counts(pass_count, fail_count);
                     close_job_resources(j);
                     gui_beep();
@@ -160,16 +165,27 @@ static void handle_job_reply(DriveJob *j)
 
                 close_job_resources(j);
 
-                sprintf(msg, "DF%ld: Formatting AmigaDOS...", done_unit);
-                gui_set_slot_status(j->slot, msg);
-                if (format_disk_amigados(done_unit)) {
-                    sprintf(msg, "PASS! DF%ld: verified & formatted", done_unit);
+                if (skip_format) {
+                    sprintf(msg, "PASS! DF%ld: verified (no format)", done_unit);
                     gui_set_slot_status(j->slot, msg);
+                    sprintf(msg, "[DF%ld:] Verified OK (AmigaDOS format skipped).", done_unit);
+                    log_append(msg);
+                    gui_set_slot_led(j->slot, LED_PASS);
                     pass_count++;
                 } else {
-                    sprintf(msg, "FAIL: DF%ld: Format failed", done_unit);
+                    sprintf(msg, "DF%ld: Formatting AmigaDOS...", done_unit);
                     gui_set_slot_status(j->slot, msg);
-                    fail_count++;
+                    if (format_disk_amigados(done_unit)) {
+                        sprintf(msg, "PASS! DF%ld: verified & formatted", done_unit);
+                        gui_set_slot_status(j->slot, msg);
+                        gui_set_slot_led(j->slot, LED_PASS);
+                        pass_count++;
+                    } else {
+                        sprintf(msg, "FAIL: DF%ld: Format failed", done_unit);
+                        gui_set_slot_status(j->slot, msg);
+                        gui_set_slot_led(j->slot, LED_FAIL);
+                        fail_count++;
+                    }
                 }
                 gui_update_counts(pass_count, fail_count);
                 gui_beep();
@@ -190,8 +206,9 @@ void disk_init(void)
         jobs[i].slot = i;
         jobs[i].unit = i;
     }
-    pass_count = 0;
-    fail_count = 0;
+    pass_count  = 0;
+    fail_count  = 0;
+    skip_format = FALSE;
 }
 
 void disk_cleanup(void)
@@ -211,6 +228,11 @@ void disk_set_unit(LONG slot, LONG unit)
     jobs[slot].unit = unit;
 }
 
+void disk_set_skip_format(BOOL skip)
+{
+    skip_format = skip;
+}
+
 void disk_toggle_job(LONG slot)
 {
     DriveJob *j;
@@ -227,6 +249,7 @@ void disk_toggle_job(LONG slot)
     /* If already running, treat click as Abort/Stop */
     if (j->state != STATE_IDLE) {
         close_job_resources(j);
+        gui_set_slot_led(slot, LED_UNTESTED);
         sprintf(msg, "DF%ld: Aborted by user.", j->unit);
         gui_set_slot_status(slot, msg);
         sprintf(msg, "[DF%ld:] Aborted by user.", j->unit);
@@ -289,6 +312,7 @@ void disk_toggle_job(LONG slot)
     if (j->io->iotd_Req.io_Actual != 0) {
         sprintf(msg, "FAIL: DF%ld: is write-protected", j->unit);
         gui_set_slot_status(slot, msg);
+        gui_set_slot_led(slot, LED_FAIL);
         log_append(msg);
         close_job_resources(j);
         return;
@@ -296,6 +320,7 @@ void disk_toggle_job(LONG slot)
 
     j->track = 0;
     j->pat   = 0;
+    gui_set_slot_led(slot, LED_UNTESTED);
     sprintf(msg, "[DF%ld:] Started surface check...", j->unit);
     log_append(msg);
     gui_set_slot_busy(slot, TRUE);

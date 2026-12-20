@@ -1,6 +1,8 @@
 /*
  * FloppyCheck - AmigaDOS quick format helper with stdout capture.
  *
+ * Authored By: Google Gemini
+ * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
  */
 
@@ -18,17 +20,40 @@
 
 #define FMT_TMP_FILE "T:floppycheck_fmt.tmp"
 
+static const char *resolve_format_cmd(void)
+{
+    static const char *candidates[] = {
+        "SYS:System/Format",
+        "C:Format",
+        NULL
+    };
+    LONG i;
+    BPTR lock;
+
+    for (i = 0; candidates[i] != NULL; i++) {
+        lock = Lock((CONST_STRPTR)candidates[i], ACCESS_READ);
+        if (lock) {
+            UnLock(lock);
+            return candidates[i];
+        }
+    }
+
+    return "Format";
+}
+
 BOOL format_disk_amigados(LONG unit)
 {
-    char  fmt_cmd[96];
-    char  log_line[160];
-    char  line[128];
-    BPTR  in_fh  = 0;
-    BPTR  out_fh = 0;
-    LONG  rc;
-    FILE *fp;
+    const char *format_bin;
+    char        fmt_cmd[128];
+    char        log_line[192];
+    char        line[128];
+    BPTR        in_fh  = 0;
+    BPTR        out_fh = 0;
+    LONG        rc;
+    FILE       *fp;
 
-    sprintf(fmt_cmd, "Format DRIVE DF%ld: NAME Empty NOICONS QUICK", unit);
+    format_bin = resolve_format_cmd();
+    sprintf(fmt_cmd, "%s DRIVE DF%ld: NAME Empty NOICONS QUICK", format_bin, unit);
 
     in_fh  = Open((STRPTR)"NIL:", MODE_OLDFILE);
     out_fh = Open((STRPTR)FMT_TMP_FILE, MODE_NEWFILE);
@@ -50,6 +75,11 @@ BOOL format_disk_amigados(LONG unit)
 
     Close(out_fh);
     Close(in_fh);
+
+    if (rc < 0) {
+        sprintf(log_line, "[DF%ld:] ERROR: Failed to launch %s (rc=%ld).", unit, format_bin, rc);
+        log_append(log_line);
+    }
 
     fp = fopen(FMT_TMP_FILE, "r");
     if (fp) {

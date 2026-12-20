@@ -1,6 +1,8 @@
 /*
  * FloppyCheck - GadTools GUI window, gadgets, and event handling.
  *
+ * Authored By: Google Gemini
+ * High Level Design By: Randall Crook
  * Released under GNU GPLv3.
  */
 
@@ -8,11 +10,16 @@
 #include <intuition/intuition.h>
 #include <intuition/gadgetclass.h>
 #include <libraries/gadtools.h>
+#include <libraries/asl.h>
+#include <dos/datetime.h>
 #include <graphics/gfxbase.h>
+#include <graphics/view.h>
 
 #include <proto/exec.h>
+#include <proto/dos.h>
 #include <proto/intuition.h>
 #include <proto/gadtools.h>
+#include <proto/asl.h>
 #include <proto/graphics.h>
 
 #include <stdio.h>
@@ -30,40 +37,255 @@
 #define GID_DRIVE_B  4
 #define GID_START_B  5
 #define GID_STATUS_B 6
-#define GID_COUNTS   7
-#define GID_QUIT     8
-#define GID_LOG      9
+#define GID_COUNTS      7
+#define GID_SKIP_FORMAT 8
+#define GID_SAVE_LOG    9
+#define GID_QUIT        10
+#define GID_LOG         11
+
+/* Menu IDs */
+#define MID_ABOUT       1
+#define MID_QUIT        2
+
+#define LED_LEFT   146
+#define LED_WIDTH  16
+#define LED_HEIGHT 16
 
 typedef struct {
     struct Gadget *gad_drive;
     struct Gadget *gad_btn;
     struct Gadget *gad_status;
+    WORD           led_top;
+    LedState       led_state;
     char           status_buf[80];
 } GuiSlot;
 
 struct IntuitionBase *IntuitionBase = NULL;
 struct GfxBase       *GfxBase       = NULL;
 struct Library       *GadToolsBase  = NULL;
+struct Library       *AslBase       = NULL;
 
 static STRPTR         drive_labels[] = {
     (STRPTR)"DF0:", (STRPTR)"DF1:", (STRPTR)"DF2:", (STRPTR)"DF3:", NULL
 };
+static struct NewMenu app_menus[] = {
+    { NM_TITLE, (STRPTR)"Project",  NULL,        0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"About...", (STRPTR)"?", 0, 0, (APTR)MID_ABOUT },
+    { NM_ITEM,  NM_BARLABEL,        NULL,        0, 0, NULL },
+    { NM_ITEM,  (STRPTR)"Quit",     (STRPTR)"Q", 0, 0, (APTR)MID_QUIT },
+    { NM_END,   NULL,               NULL,        0, 0, NULL }
+};
 static struct Window *win        = NULL;
+static struct Menu   *menu_strip = NULL;
 static struct Gadget *glist      = NULL;
 static struct Gadget *gad_counts = NULL;
 static struct Gadget *gad_log    = NULL;
 static APTR           vi         = NULL;
 static GuiSlot        slots[NUM_SLOTS];
+static LONG           led_pens[3] = { -1, -1, -1 };
+static BOOL           led_pens_owned[3] = { FALSE, FALSE, FALSE };
 static char           counts_buf[64];
+static char           last_drawer[256] = "RAM:";
+
+static void obtain_led_pens(void)
+{
+    struct ColorMap *cm;
+    struct DrawInfo *dri;
+    static const ULONG rgb[3][3] = {
+        { 0xFFFFFFFFUL, 0xAAAAAAAAUL, 0x00000000UL }, /* LED_UNTESTED: amber */
+        { 0xEEEEEEEEUL, 0x11111111UL, 0x11111111UL }, /* LED_FAIL:     red   */
+        { 0x11111111UL, 0xCCCCCCCCUL, 0x22222222UL }  /* LED_PASS:     green */
+    };
+    LONG i;
+
+    if (!win || !win->WScreen) {
+        return;
+    }
+
+    if (GfxBase->LibNode.lib_Version >= 39) {
+        cm = win->WScreen->ViewPort.ColorMap;
+        for (i = 0; i < 3; i++) {
+            led_pens[i] = ObtainBestPen(cm, rgb[i][0], rgb[i][1], rgb[i][2],
+                                        OBP_Precision, PRECISION_GUI,
+                                        OBP_FailIfBad, FALSE,
+                                        TAG_DONE);
+            if (led_pens[i] >= 0) {
+                led_pens_owned[i] = TRUE;
+            }
+        }
+    } else {
+        /* Fallback for AmigaOS 2.04/2.1 (no ObtainBestPen) */
+        dri = GetScreenDrawInfo(win->WScreen);
+        if (dri) {
+            led_pens[LED_UNTESTED] = dri->dri_Pens[BACKGROUNDPEN];
+            led_pens[LED_FAIL]     = dri->dri_Pens[TEXTPEN];
+            led_pens[LED_PASS]     = dri->dri_Pens[FILLPEN];
+            FreeScreenDrawInfo(win->WScreen, dri);
+        } else {
+            led_pens[LED_UNTESTED] = 0;
+            led_pens[LED_FAIL]     = 1;
+            led_pens[LED_PASS]     = 3;
+        }
+    }
+}
+
+static void release_led_pens(void)
+{
+    struct ColorMap *cm;
+    LONG             i;
+
+    if (!win || !win->WScreen) {
+        return;
+    }
+
+    cm = win->WScreen->ViewPort.ColorMap;
+    for (i = 0; i < 3; i++) {
+        if (led_pens_owned[i] && led_pens[i] >= 0 && GfxBase->LibNode.lib_Version >= 39) {
+            ReleasePen(cm, led_pens[i]);
+        }
+        led_pens[i]       = -1;
+        led_pens_owned[i] = FALSE;
+    }
+}
+
+static void draw_slot_led(LONG slot)
+{
+    LONG pen;
+    WORD x;
+    WORD y;
+
+    if (slot < 0 || slot >= NUM_SLOTS || !win || !vi) {
+        return;
+    }
+
+    x   = LED_LEFT;
+    y   = slots[slot].led_top;
+    pen = led_pens[slots[slot].led_state];
+    if (pen < 0) {
+        pen = 0;
+    }
+
+    DrawBevelBox(win->RPort, x, y, LED_WIDTH, LED_HEIGHT,
+                 GT_VisualInfo, (ULONG)vi,
+                 GTBB_Recessed, TRUE,
+                 TAG_DONE);
+    SetAPen(win->RPort, (ULONG)pen);
+    RectFill(win->RPort, x + 2, y + 1, x + LED_WIDTH - 3, y + LED_HEIGHT - 2);
+}
+
+static void show_about_dialog(void)
+{
+    struct EasyStruct es;
+
+    es.es_StructSize   = sizeof(struct EasyStruct);
+    es.es_Flags        = 0;
+    es.es_Title        = (STRPTR)"About FloppyCheck";
+    es.es_TextFormat   = (STRPTR)
+        "FloppyCheck Dual (GPLv3)\n"
+        "Build Date: " __DATE__ "\n\n"
+        "Authored By: Google Gemini\n"
+        "High Level Design By: Randall Crook\n\n"
+        "https://github.com/thumper109/FloppyCheck";
+    es.es_GadgetFormat = (STRPTR)"OK";
+
+    EasyRequestArgs(win, &es, NULL, NULL);
+}
+
+static void build_default_log_name(char *buf, ULONG buf_size)
+{
+    struct DateTime dt;
+    char            date_buf[LEN_DATSTRING];
+    LONG            hour;
+    LONG            min;
+    LONG            sec;
+
+    memset(&dt, 0, sizeof(dt));
+    memset(date_buf, 0, sizeof(date_buf));
+
+    DateStamp(&dt.dat_Stamp);
+    dt.dat_Format  = FORMAT_CDN;
+    dt.dat_Flags   = 0;
+    dt.dat_StrDay  = NULL;
+    dt.dat_StrDate = (STRPTR)date_buf;
+    dt.dat_StrTime = NULL;
+
+    hour = dt.dat_Stamp.ds_Minute / 60;
+    min  = dt.dat_Stamp.ds_Minute % 60;
+    sec  = dt.dat_Stamp.ds_Tick / TICKS_PER_SECOND;
+
+    if (DateToStr(&dt) && strlen(date_buf) == 8) {
+        /* FORMAT_CDN is dd-mm-yy; keep <= 30 chars for AmigaOS OFS/FFS */
+        sprintf(buf, "%.2s%.2s%.2s_%02ld%02ld%02ld_floppycheck.log",
+                date_buf + 6, date_buf + 3, date_buf, hour, min, sec);
+    } else {
+        strncpy(buf, "floppycheck.log", buf_size - 1);
+        buf[buf_size - 1] = '\0';
+    }
+}
+
+static void save_log_dialog(void)
+{
+    struct FileRequester *fr;
+    static char           default_file[64];
+    static char           path[512];
+    static char           msg[600];
+
+    if (!AslBase) {
+        log_append("ERROR: asl.library v37 not available.");
+        return;
+    }
+
+    build_default_log_name(default_file, sizeof(default_file));
+
+    fr = (struct FileRequester *)AllocAslRequestTags(
+        ASL_FileRequest,
+        ASLFR_Window,        (ULONG)win,
+        ASLFR_TitleText,     (ULONG)"Save Log As",
+        ASLFR_PositiveText,  (ULONG)"Save",
+        ASLFR_InitialDrawer, (ULONG)last_drawer,
+        ASLFR_InitialFile,   (ULONG)default_file,
+        ASLFR_DoSaveMode,    TRUE,
+        TAG_DONE);
+    if (!fr) {
+        log_append("ERROR: Could not allocate file requester.");
+        return;
+    }
+
+    if (AslRequest(fr, NULL)) {
+        if (fr->fr_File && fr->fr_File[0] != '\0') {
+            strncpy(path, fr->fr_Drawer ? (const char *)fr->fr_Drawer : "", sizeof(path) - 1);
+            path[sizeof(path) - 1] = '\0';
+
+            if (!AddPart((STRPTR)path, fr->fr_File, sizeof(path))) {
+                log_append("ERROR: Log file path is too long.");
+            } else {
+                strncpy(last_drawer, fr->fr_Drawer ? (const char *)fr->fr_Drawer : "", sizeof(last_drawer) - 1);
+                last_drawer[sizeof(last_drawer) - 1] = '\0';
+
+                if (log_save(path)) {
+                    sprintf(msg, "Log saved to %s", path);
+                } else {
+                    sprintf(msg, "ERROR: Could not save log to %s", path);
+                }
+                log_append(msg);
+            }
+        }
+    }
+
+    FreeAslRequest(fr);
+}
 
 static struct Gadget *create_slot_gadgets(struct Gadget *gad, struct NewGadget *ng,
                                           LONG slot, WORD top_edge,
                                           UWORD id_drive, UWORD id_start, UWORD id_status,
                                           const char *initial_status)
 {
+    slots[slot].led_top   = top_edge;
+    slots[slot].led_state = LED_UNTESTED;
+
     ng->ng_LeftEdge   = 66;
     ng->ng_TopEdge    = top_edge;
-    ng->ng_Width      = 84;
+    ng->ng_Width      = 76;
     ng->ng_Height     = 16;
     ng->ng_GadgetText = (CONST_STRPTR)"Drive:";
     ng->ng_GadgetID   = id_drive;
@@ -73,7 +295,7 @@ static struct Gadget *create_slot_gadgets(struct Gadget *gad, struct NewGadget *
                                                GTCY_Active, (ULONG)slot,
                                                TAG_DONE);
 
-    ng->ng_LeftEdge   = 156;
+    ng->ng_LeftEdge   = 166;
     ng->ng_TopEdge    = top_edge;
     ng->ng_Width      = 80;
     ng->ng_Height     = 16;
@@ -82,9 +304,9 @@ static struct Gadget *create_slot_gadgets(struct Gadget *gad, struct NewGadget *
     ng->ng_Flags      = PLACETEXT_IN;
     gad = slots[slot].gad_btn = CreateGadget(BUTTON_KIND, gad, ng, TAG_DONE);
 
-    ng->ng_LeftEdge   = 242;
+    ng->ng_LeftEdge   = 252;
     ng->ng_TopEdge    = top_edge;
-    ng->ng_Width      = 178;
+    ng->ng_Width      = 256;
     ng->ng_Height     = 16;
     ng->ng_GadgetText = (CONST_STRPTR)"";
     ng->ng_GadgetID   = id_status;
@@ -109,6 +331,7 @@ BOOL gui_init(void)
     IntuitionBase = (struct IntuitionBase *)OpenLibrary("intuition.library", 37);
     GfxBase       = (struct GfxBase *)OpenLibrary("graphics.library", 37);
     GadToolsBase  = OpenLibrary("gadtools.library", 37);
+    AslBase       = OpenLibrary("asl.library", 37);
     if (!IntuitionBase || !GfxBase || !GadToolsBase) {
         return FALSE;
     }
@@ -129,20 +352,40 @@ BOOL gui_init(void)
     gad = create_slot_gadgets(gad, &ng, 1, 44,
                               GID_DRIVE_B, GID_START_B, GID_STATUS_B, "DF1: Ready.");
 
-    /* Shared counters & Quit */
+    /* Shared counters, No format toggle, Save Log & Quit */
     ng.ng_LeftEdge   = 20;
     ng.ng_TopEdge    = 68;
-    ng.ng_Width      = 310;
+    ng.ng_Width      = 182;
     ng.ng_Height     = 16;
     ng.ng_GadgetText = (CONST_STRPTR)"";
     ng.ng_GadgetID   = GID_COUNTS;
     ng.ng_Flags      = PLACETEXT_LEFT;
     gad = gad_counts = CreateGadget(TEXT_KIND, gad, &ng,
                                     GTTX_Border, TRUE,
-                                    GTTX_Text, (ULONG)"PASS: 0   |   FAIL: 0",
+                                    GTTX_Text, (ULONG)"PASS: 0  |  FAIL: 0",
                                     TAG_DONE);
 
-    ng.ng_LeftEdge   = 338;
+    ng.ng_LeftEdge   = 214;
+    ng.ng_TopEdge    = 70;
+    ng.ng_Width      = 26;
+    ng.ng_Height     = 11;
+    ng.ng_GadgetText = (CONST_STRPTR)"No format";
+    ng.ng_GadgetID   = GID_SKIP_FORMAT;
+    ng.ng_Flags      = PLACETEXT_RIGHT;
+    gad = CreateGadget(CHECKBOX_KIND, gad, &ng,
+                       GTCB_Checked, FALSE,
+                       TAG_DONE);
+
+    ng.ng_LeftEdge   = 332;
+    ng.ng_TopEdge    = 68;
+    ng.ng_Width      = 86;
+    ng.ng_Height     = 16;
+    ng.ng_GadgetText = (CONST_STRPTR)"Save Log";
+    ng.ng_GadgetID   = GID_SAVE_LOG;
+    ng.ng_Flags      = PLACETEXT_IN;
+    gad = CreateGadget(BUTTON_KIND, gad, &ng, TAG_DONE);
+
+    ng.ng_LeftEdge   = 426;
     ng.ng_TopEdge    = 68;
     ng.ng_Width      = 82;
     ng.ng_Height     = 16;
@@ -154,8 +397,8 @@ BOOL gui_init(void)
     /* Scrollable log pane */
     ng.ng_LeftEdge   = 20;
     ng.ng_TopEdge    = 92;
-    ng.ng_Width      = 400;
-    ng.ng_Height     = 84;
+    ng.ng_Width      = 488;
+    ng.ng_Height     = 122;
     ng.ng_GadgetText = (CONST_STRPTR)"";
     ng.ng_GadgetID   = GID_LOG;
     ng.ng_Flags      = PLACETEXT_LEFT;
@@ -166,15 +409,17 @@ BOOL gui_init(void)
 
     win = OpenWindowTags(NULL,
                          WA_Title,       (ULONG)"FloppyCheck Dual (GPLv3)",
-                         WA_Width,       440,
-                         WA_Height,      188,
+                         WA_Width,       528,
+                         WA_Height,      226,
                          WA_PubScreen,   (ULONG)scr,
                          WA_Gadgets,     (ULONG)glist,
                          WA_CloseGadget, TRUE,
                          WA_DragBar,     TRUE,
                          WA_DepthGadget, TRUE,
-                         WA_Activate,    TRUE,
-                         WA_IDCMP,       IDCMP_CLOSEWINDOW | IDCMP_GADGETUP | IDCMP_REFRESHWINDOW,
+                         WA_Activate,     TRUE,
+                         WA_NewLookMenus, TRUE,
+                         WA_IDCMP,        IDCMP_CLOSEWINDOW | IDCMP_GADGETUP |
+                                          IDCMP_REFRESHWINDOW | IDCMP_MENUPICK,
                          TAG_DONE);
 
     UnlockPubScreen(NULL, scr);
@@ -182,8 +427,23 @@ BOOL gui_init(void)
         return FALSE;
     }
 
+    menu_strip = CreateMenus(app_menus, GTMN_FrontPen, 0, TAG_DONE);
+    if (menu_strip) {
+        if (LayoutMenus(menu_strip, vi,
+                        GTMN_NewLookMenus, TRUE,
+                        TAG_DONE)) {
+            SetMenuStrip(win, menu_strip);
+        } else {
+            FreeMenus(menu_strip);
+            menu_strip = NULL;
+        }
+    }
+
+    obtain_led_pens();
     log_bind_gadget(win, gad_log);
     GT_RefreshWindow(win, NULL);
+    draw_slot_led(0);
+    draw_slot_led(1);
     log_append("Dual-drive mode ready. Select drives and click Test/Stop.");
 
     return TRUE;
@@ -192,6 +452,14 @@ BOOL gui_init(void)
 void gui_cleanup(void)
 {
     log_bind_gadget(NULL, NULL);
+    release_led_pens();
+    if (win && menu_strip) {
+        ClearMenuStrip(win);
+    }
+    if (menu_strip) {
+        FreeMenus(menu_strip);
+        menu_strip = NULL;
+    }
     if (win) {
         CloseWindow(win);
         win = NULL;
@@ -207,6 +475,10 @@ void gui_cleanup(void)
     gad_counts = NULL;
     gad_log    = NULL;
 
+    if (AslBase) {
+        CloseLibrary(AslBase);
+        AslBase = NULL;
+    }
     if (GadToolsBase) {
         CloseLibrary(GadToolsBase);
         GadToolsBase = NULL;
@@ -247,17 +519,44 @@ BOOL gui_handle_events(void)
                 break;
             case IDCMP_REFRESHWINDOW:
                 GT_BeginRefresh(win);
+                draw_slot_led(0);
+                draw_slot_led(1);
                 GT_EndRefresh(win, TRUE);
+                break;
+            case IDCMP_MENUPICK:
+                if (menu_strip) {
+                    while (code != MENUNULL) {
+                        struct MenuItem *item = ItemAddress(menu_strip, code);
+                        if (!item) {
+                            break;
+                        }
+                        switch ((ULONG)GTMENUITEM_USERDATA(item)) {
+                            case MID_ABOUT:
+                                show_about_dialog();
+                                break;
+                            case MID_QUIT:
+                                keep_running = FALSE;
+                                break;
+                        }
+                        code = item->NextSelect;
+                    }
+                }
                 break;
             case IDCMP_GADGETUP:
                 if (g->GadgetID == GID_DRIVE_A) {
                     disk_set_unit(0, (LONG)code);
+                    gui_set_slot_led(0, LED_UNTESTED);
                 } else if (g->GadgetID == GID_DRIVE_B) {
                     disk_set_unit(1, (LONG)code);
+                    gui_set_slot_led(1, LED_UNTESTED);
                 } else if (g->GadgetID == GID_START_A) {
                     disk_toggle_job(0);
                 } else if (g->GadgetID == GID_START_B) {
                     disk_toggle_job(1);
+                } else if (g->GadgetID == GID_SKIP_FORMAT) {
+                    disk_set_skip_format((BOOL)(code != 0));
+                } else if (g->GadgetID == GID_SAVE_LOG) {
+                    save_log_dialog();
                 } else if (g->GadgetID == GID_QUIT) {
                     keep_running = FALSE;
                 }
@@ -298,9 +597,19 @@ void gui_set_slot_busy(LONG slot, BOOL busy)
     }
 }
 
+void gui_set_slot_led(LONG slot, LedState state)
+{
+    if (slot < 0 || slot >= NUM_SLOTS) {
+        return;
+    }
+
+    slots[slot].led_state = state;
+    draw_slot_led(slot);
+}
+
 void gui_update_counts(LONG pass_count, LONG fail_count)
 {
-    sprintf(counts_buf, "PASS: %ld   |   FAIL: %ld", pass_count, fail_count);
+    sprintf(counts_buf, "PASS: %ld  |  FAIL: %ld", pass_count, fail_count);
     if (gad_counts && win) {
         GT_SetGadgetAttrs(gad_counts, win, NULL,
                           GTTX_Text, (ULONG)counts_buf,
