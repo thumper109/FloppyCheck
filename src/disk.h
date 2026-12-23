@@ -14,7 +14,7 @@
 /* Initialise all drive job slots and reset PASS/FAIL counters and options. */
 void  disk_init(void);
 
-/* Abort any in-flight I/O, stop drive motors, and free all job resources. */
+/* Abort any in-flight I/O, stop motors, uninhibit drives, and free resources. */
 void  disk_cleanup(void);
 
 /* Assign a floppy unit number (0..3 for DF0:..DF3:) to a UI slot (0..NUM_SLOTS-1). */
